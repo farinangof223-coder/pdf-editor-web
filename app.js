@@ -1,7 +1,7 @@
-import './vendor/pdf-lib.bundle.js';
-import * as pdfjs from './vendor/pdf.min.mjs';
+import './pdf-lib.bundle.js';
+import * as pdfjs from './pdf.min.mjs';
 
-const vendor = new URL('./vendor/', import.meta.url).href;
+const vendor = new URL('./', import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = vendor + 'pdf.worker.min.mjs';
 const $ = id => document.getElementById(id);
 const PDFLib = globalThis.PDFLib;
@@ -65,7 +65,7 @@ async function loadSource(bytes,name) {
   // Load both representations before admitting a file, so unsupported encryption fails early.
   const libDoc=await PDFDocument.load(bytes);
   const loading=pdfjs.getDocument({
-    data:bytes.slice(), cMapUrl:vendor+'cmaps/', cMapPacked:true,
+    data:bytes.slice(), cMapUrl:vendor, cMapPacked:true,
     standardFontDataUrl:vendor+'standard_fonts/', wasmUrl:vendor+'wasm/',
     iccUrl:vendor+'iccs/', isEvalSupported:false, enableXfa:false
   });
