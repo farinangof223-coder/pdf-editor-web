@@ -5,13 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'">
 <meta name="description" content="Editor PDF privado en el navegador. Edita, firma, organiza y exporta tus documentos.">
-<title>PDF Editor Pro</title>
+<title>PDF Editor Pro · Edición directa v3</title>
 <link rel="stylesheet" href="./styles.css">
-<script type="module" src="./app.js"></script>
+<script type="module" src="./app_directa_v3.js"></script>
 </head>
 <body>
 <header class="header">
-  <a class="brand" href="./"><span class="brand-mark">PDF</span><span>Editor <strong>Pro</strong></span></a>
+  <a class="brand" href="./"><span class="brand-mark">PDF</span><span>Editor <strong>Pro</strong></span><span style="font-size:11px;color:#c6d3e3;letter-spacing:0;white-space:nowrap">Directa v3</span></a>
   <div class="doc-title" id="docTitle">Sin documento abierto</div>
   <div class="header-actions">
     <button id="newDoc" class="button subtle">Nuevo</button>
@@ -24,7 +24,7 @@
     <div class="welcome-card">
       <div class="file-mark" aria-hidden="true"><span>PDF</span></div>
       <h1>Edita tus documentos PDF</h1>
-      <p>Corrige textos, agrega firmas y organiza páginas sin enviar tus archivos a internet.</p>
+      <p>Edita palabras directamente en el PDF, agrega firmas y organiza páginas sin enviar tus archivos a internet.</p>
       <button class="button primary large" id="welcomeOpen">Seleccionar PDF <span aria-hidden="true">↗</span></button>
       <p class="hint">O arrastra uno o varios archivos PDF aquí.</p>
       <div class="privacy"><span class="green-dot"></span> Procesamiento local · Sin cuentas · Sin historial</div>
@@ -97,13 +97,6 @@
 </main>
 <input type="file" id="fileInput" accept="application/pdf,.pdf" multiple hidden>
 <input type="file" id="imageInput" accept="image/png,image/jpeg,image/webp" hidden>
-<dialog id="textDialog">
-  <form id="textForm"><div class="dialog-heading"><h2 id="textDialogTitle">Agregar texto</h2><button type="button" class="icon-btn close-dialog" aria-label="Cerrar">✕</button></div>
-    <label for="textValue">Texto</label><textarea id="textValue" rows="4" required></textarea>
-    <p id="replaceWarning" class="warning hidden">La corrección cubre el texto original y superpone el nuevo. No elimina el contenido original del archivo; no es una herramienta de censura segura.</p>
-    <div class="dialog-actions"><button type="button" class="button neutral close-dialog">Cancelar</button><button type="submit" class="button primary">Aplicar</button></div>
-  </form>
-</dialog>
 <dialog id="signatureDialog">
   <div class="dialog-heading"><h2>Dibujar firma</h2><button type="button" class="icon-btn close-dialog" aria-label="Cerrar">✕</button></div>
   <p>Dibuja tu firma con el mouse o la pantalla táctil.</p>
