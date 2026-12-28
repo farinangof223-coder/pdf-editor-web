@@ -12,7 +12,7 @@ const state = {
 };
 const modeInfo = {
   select: ['Selección','Selecciona una edición sobre la página para modificarla, moverla o eliminarla.'],
-  replace: ['Corregir texto','Haz clic sobre un texto del PDF. Se cubrirá visualmente y se añadirá el nuevo contenido.'],
+  replace: ['Corregir texto','Haz clic en una palabra o un valor. Se detectarán la fuente, el tamaño, el estilo y el color del original.'],
   text: ['Texto','Haz clic en el punto de la página donde quieras escribir.'],
   highlight: ['Resaltar','Arrastra sobre el área que deseas resaltar.'],
   whiteout: ['Cubrir','Arrastra para cubrir un área con blanco. Esto no es una censura segura.'],
@@ -67,7 +67,7 @@ async function loadSource(bytes,name) {
   const loading=pdfjs.getDocument({
     data:bytes.slice(), cMapUrl:vendor, cMapPacked:true,
     standardFontDataUrl:vendor+'standard_fonts/', wasmUrl:vendor+'wasm/',
-    iccUrl:vendor+'iccs/', isEvalSupported:false, enableXfa:false
+    iccUrl:vendor+'iccs/', isEvalSupported:false, enableXfa:false, fontExtraProperties:true
   });
   const doc=await loading.promise;
   return {id:uid(),name,doc,libDoc};
@@ -224,12 +224,70 @@ async function deletePage(){
   state.current=Math.min(state.current,state.pages.length-1);
   state.selection=null;refreshControls();await refreshThumbs();await renderPage();
 }
-function fontSpec(op){return (op.bold?'700 ':'400 ')+op.fontSize+'px Arial, sans-serif';}
+// La fuente incrustada se usa cuando PDF.js puede mostrar todos los glifos
+// del nuevo texto. En caso contrario, se conserva la familia y el estilo más
+// cercanos que el navegador puede representar.
+const fontOptions=['Arial','Calibri','Aptos','Times New Roman','Cambria','Helvetica','Courier New','Verdana','Tahoma','Georgia','Trebuchet MS','Century Gothic','Garamond','Segoe UI','sans-serif','serif','monospace'];
 const measure=document.createElement('canvas').getContext('2d');
-function textSize(op){
-  measure.font=fontSpec(op);
+const safeFamily = name => JSON.stringify(String(name || 'Arial').replace(/[\u0000-\u001f]/g,'').slice(0,100));
+function cleanFontName(name){
+  return String(name||'').replace(/^[A-Z]{6}\+/,'').replace(/[_]+/g,' ').trim();
+}
+function fontFamilyProfile(raw,style,f){
+  const name=cleanFontName(raw), n=name.toLowerCase().replace(/[^a-z0-9]/g,'');
+  const families=[
+    [/timesnewroman|timesroman|timesbold|timesitalic|^times$/,'Times New Roman'],
+    [/calibri/,'Calibri'],[/aptos/,'Aptos'],[/cambria/,'Cambria'],
+    [/arial/,'Arial'],[/helvetica/,'Helvetica'],[/liberationsans/,'Arial'],
+    [/liberationserif|foxitserif/,'Times New Roman'],[/courier|liberationmono|foxitfixed/,'Courier New'],
+    [/segoeui/,'Segoe UI'],[/trebuchet/,'Trebuchet MS'],[/centurygothic/,'Century Gothic'],
+    [/verdana/,'Verdana'],[/tahoma/,'Tahoma'],[/georgia/,'Georgia'],[/garamond/,'Garamond'],
+    [/palatino/,'Palatino Linotype'],[/roboto/,'Roboto'],[/noto/,'Noto Sans'],[/opensans/,'Open Sans']
+  ];
+  const known=families.find(([regex])=>regex.test(n));
+  const generic=/mono|fixed|courier/i.test(f?.fallbackName||style?.fontFamily||name)?'monospace':
+    /(?:^|[^a-z])serif/i.test(f?.fallbackName||style?.fontFamily||'')&&!/sans/i.test(f?.fallbackName||style?.fontFamily||'')?'serif':'sans-serif';
+  const family=known?.[1]||name.replace(/(?:[- ,]?(?:regular|medium|book|bolditalic|boldoblique|semibold|demibold|bold|italic|oblique|heavy|black|psmt|mt))+$/i,'').replace(/([a-z])([A-Z])/g,'$1 $2').trim()||
+    (generic==='serif'?'Times New Roman':generic==='monospace'?'Courier New':'Arial');
+  const bold=!!(f?.bold||f?.black||/bold|heavy|black|demi/i.test(name));
+  const italic=!!(f?.italic||/italic|oblique/i.test(name));
+  return {name:name||family,family,generic,bold,italic};
+}
+function canDisplayExact(profile,text,bold,italic){
+  return !!(profile?.embeddedName && profile.embeddedReady && bold===profile.bold && italic===profile.italic &&
+    Array.from(text.replace(/\n/g,'')).every(c=>profile.glyphs.has(c)));
+}
+function fontForLine(op,line){
+  const profile=op.sourceFont,auto=(op.fontChoice||'auto')==='auto';
+  if(auto&&canDisplayExact(profile,line,!!op.bold,!!op.italic)){
+    return {font:op.fontSize+'px '+safeFamily(profile.embeddedName),text:Array.from(line,c=>profile.glyphs.get(c)).join(''),exact:true};
+  }
+  const name=(auto?(profile?.family||op.fontFamily||'Arial'):op.fontChoice)||'Arial';
+  const generic=auto?(profile?.generic||'sans-serif'):/serif|cambria|times|georgia|garamond/i.test(name)&&!/sans/i.test(name)?'serif':/mono|courier/i.test(name)?'monospace':'sans-serif';
+  const family=['sans-serif','serif','monospace'].includes(name)?name:safeFamily(name)+', '+generic;
+  return {font:(op.italic?'italic ':'normal ')+(op.bold?'700 ':'400 ')+op.fontSize+'px '+family,text:line,exact:false};
+}
+function lineMeasure(op,line){
+  const spec=fontForLine(op,line);
+  measure.font=spec.font;
+  return {...spec,width:Math.max(0,measure.measureText(spec.text).width)};
+}
+function textLayout(op){
   const lines=op.text.split('\n');
-  return {w:Math.max(8,...lines.map(s=>measure.measureText(s).width))+3,h:Math.max(8,lines.length*op.fontSize*1.22)};
+  return lines.map(line=>{
+    const measured=lineMeasure(op,line),sourceScale=op.kind==='replace'?(op.sourceScale||1):1;
+    let scale=sourceScale;
+    const available=Math.max(1,(op.coverW||0)-(op.insetX||0)*2);
+    if(op.kind==='replace'&&op.fit!==false&&measured.width*scale>available)scale=available/Math.max(1,measured.width);
+    const width=measured.width*scale;
+    const slack=op.kind==='replace'?Math.max(0,available-width):0;
+    const align=op.align==='right'?slack:op.align==='center'?slack/2:0;
+    return {...measured,scale,width,offset:(op.insetX??0.5)+align};
+  });
+}
+function textSize(op){
+  const lines=textLayout(op);
+  return {w:Math.max(8,...lines.map(l=>l.width+l.offset))+2,h:Math.max(8,(op.baselineOffset??op.fontSize*.92)+(lines.length-1)*op.fontSize*1.22+op.fontSize*.27)};
 }
 function bounds(op){
   if(op.kind==='text'||op.kind==='replace'){
@@ -240,11 +298,17 @@ function bounds(op){
 function drawOp(ctx,op){
   ctx.save();
   if(op.kind==='replace'){
-    ctx.fillStyle='#fff';ctx.fillRect(op.x,op.y,op.coverW,op.coverH);
+    ctx.fillStyle=op.background||'#fff';ctx.fillRect(op.x,op.y,op.coverW,op.coverH);
   }
   if(op.kind==='text'||op.kind==='replace'){
-    ctx.font=fontSpec(op);ctx.fillStyle=op.color;ctx.textBaseline='top';
-    op.text.split('\n').forEach((line,i)=>ctx.fillText(line,op.x+1,op.y+i*op.fontSize*1.22));
+    ctx.fillStyle=op.color;ctx.textBaseline='alphabetic';
+    textLayout(op).forEach((line,i)=>{
+      ctx.save();ctx.font=line.font;
+      ctx.translate(op.x+line.offset,op.y+(op.baselineOffset??op.fontSize*.92)+i*op.fontSize*1.22);
+      ctx.scale(line.scale,1);
+      ctx.fillText(line.text,0,0);
+      ctx.restore();
+    });
   }else if(op.kind==='highlight'){
     ctx.fillStyle='rgba(255,221,68,.40)';ctx.fillRect(op.x,op.y,op.w,op.h);
   }else if(op.kind==='whiteout'){
@@ -282,7 +346,7 @@ function updateProperties(){
   const isText=op.kind==='text'||op.kind==='replace';
   $('textEditLabel').classList.toggle('hidden',!isText);$('opText').classList.toggle('hidden',!isText);
   $('sizeFields').classList.toggle('hidden',isText);
-  if(isText){$('opText').value=op.text;$('fontSize').value=op.fontSize;$('textColor').value=op.color;$('bold').checked=op.bold;}
+  if(isText){$('opText').value=op.text;setStyleControls('side',op,op.sourceFont);}
   else{$('opWidth').value=Math.round(op.w*10)/10;$('opHeight').value=Math.round(op.h*10)/10;}
 }
 function selectOp(op){
@@ -304,32 +368,207 @@ function localPoint(event){
 function hitOp(p){
   return [...page().ops].reverse().find(op=>{const b=bounds(op);return p.x>=b.x-3&&p.y>=b.y-3&&p.x<=b.x+b.w+3&&p.y<=b.y+b.h+3;});
 }
+const pageFontMaps=new WeakMap();
+async function collectGlyphs(pdfPage){
+  if(pageFontMaps.has(pdfPage))return pageFontMaps.get(pdfPage);
+  const job=(async()=>{
+    const map=new Map();
+    const ops=await pdfPage.getOperatorList();
+    let current=null,stack=[];
+    for(let i=0;i<ops.fnArray.length;i++){
+      const fn=ops.fnArray[i],args=ops.argsArray[i];
+      if(fn===pdfjs.OPS.save)stack.push(current);
+      else if(fn===pdfjs.OPS.restore)current=stack.length?stack.pop():null;
+      else if(fn===pdfjs.OPS.setFont){current=args?.[0];if(current&&!map.has(current))map.set(current,new Map());}
+      else if(current&&(fn===pdfjs.OPS.showText||fn===pdfjs.OPS.showSpacedText||fn===pdfjs.OPS.nextLineShowText)){
+        const walk=value=>{
+          if(Array.isArray(value)){value.forEach(walk);return;}
+          if(value&&typeof value==='object'&&typeof value.unicode==='string'&&Array.from(value.unicode).length===1&&
+            typeof value.fontChar==='string'&&!value.accent&&value.isInFont!==false)map.get(current).set(value.unicode,value.fontChar);
+        };
+        walk(args);
+      }
+    }
+    return map;
+  })().catch(()=>new Map());
+  pageFontMaps.set(pdfPage,job);
+  return job;
+}
+function sourceFontProfile(pdfPage,item,style,glyphMaps){
+  let f=null;
+  try{if(pdfPage.commonObjs.has(item.fontName))f=pdfPage.commonObjs.get(item.fontName);}catch{}
+  const profile=fontFamilyProfile(f?.name||f?.systemFontInfo?.baseFontName||style?.fontSubstitution||'',style,f);
+  const glyphs=new Map(glyphMaps.get(item.fontName)||[]);
+  // PDF.js convierte los códigos internos del PDF a los glifos de una fuente
+  // web temporal. Recuperamos además los códigos disponibles del subconjunto.
+  if(f?.toFontChar&&f?.toUnicode){
+    const unicodeMap=f.toUnicode._map;
+    for(const key of Object.keys(f.toFontChar)){
+      const code=f.toFontChar[key];
+      let str=unicodeMap?.[key];
+      if(!str&&Number.isInteger(f.toUnicode.firstChar)&&+key>=f.toUnicode.firstChar&&+key<=f.toUnicode.lastChar)str=String.fromCodePoint(+key);
+      if(typeof str!=='string'||Array.from(str).length!==1||glyphs.has(str))continue;
+      try{
+        if(typeof code==='number'&&code>0)glyphs.set(str,String.fromCodePoint(code));
+        else if(typeof code==='string'&&Array.from(code).length===1)glyphs.set(str,code);
+      }catch{}
+    }
+  }
+  const embeddedName=f?.cssFontInfo?.fontFamily||f?.loadedName||item.fontName;
+  const embeddedReady=!!(f&&!f.missingFile&&!f.disableFontFace&&!f.isType3Font&&!f.isInvalidPDFjsFont&&document.fonts&&
+    [...document.fonts].some(face=>String(face.family).replace(/["']/g,'')===embeddedName&&face.status==='loaded'));
+  return {...profile,glyphs,embeddedName,embeddedReady};
+}
+function rgbHex(rgb){return '#'+rgb.map(v=>Math.round(clamp(v,0,255)).toString(16).padStart(2,'0')).join('');}
+function detectColors(box,view){
+  const defaultColors={color:'#111827',background:'#ffffff'};
+  try{
+    const canvas=$('pdfCanvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});
+    const points=[[box.x,box.y],[box.x+box.w,box.y],[box.x,box.y+box.h],[box.x+box.w,box.y+box.h]].map(([x,y])=>mapPoint(view.base,view.view,x,y).map(n=>n*view.ratio));
+    const xx=clamp(Math.floor(Math.min(...points.map(p=>p[0]))),0,canvas.width-1),yy=clamp(Math.floor(Math.min(...points.map(p=>p[1]))),0,canvas.height-1);
+    const right=clamp(Math.ceil(Math.max(...points.map(p=>p[0]))),xx+1,canvas.width),bottom=clamp(Math.ceil(Math.max(...points.map(p=>p[1]))),yy+1,canvas.height);
+    const w=right-xx,h=bottom-yy;
+    if(w<2||h<2||w*h>2000000)return defaultColors;
+    const pixels=ctx.getImageData(xx,yy,w,h).data,bins=new Map(),samples=[];
+    const stride=Math.max(1,Math.floor(Math.sqrt(w*h/9000)));
+    for(let y=0;y<h;y+=stride)for(let x=0;x<w;x+=stride){
+      const index=(y*w+x)*4;
+      if(pixels[index+3]<224)continue;
+      const c=[pixels[index],pixels[index+1],pixels[index+2]];
+      samples.push(c);
+      const k=c.map(v=>v>>4).join(',');
+      const a=bins.get(k)||{n:0,sum:[0,0,0]};a.n++;for(let i=0;i<3;i++)a.sum[i]+=c[i];bins.set(k,a);
+    }
+    if(!samples.length)return defaultColors;
+    const bgBucket=[...bins.values()].sort((a,b)=>b.n-a.n)[0];
+    const bg=bgBucket.sum.map(x=>x/bgBucket.n);
+    const distance=c=>Math.hypot(c[0]-bg[0],c[1]-bg[1],c[2]-bg[2]);
+    const max=Math.max(...samples.map(distance));
+    if(max<25)return {color:'#111827',background:rgbHex(bg)};
+    const ink=samples.filter(c=>distance(c)>=Math.max(40,max*.86));
+    if(!ink.length)return defaultColors;
+    const fg=[0,1,2].map(i=>ink.reduce((a,c)=>a+c[i],0)/ink.length);
+    return {color:rgbHex(fg),background:rgbHex(bg)};
+  }catch{return defaultColors;}
+}
+function makeTarget(item,style,profile,t,base,p){
+  const fontSize=clamp(Math.hypot(t[2],t[3]),3,300);
+  if(Math.abs(t[1])>fontSize*.25||Math.abs(t[2])>fontSize*.25||style?.vertical)return null;
+  const advance=Math.max(1,item.width*base.scale*(base.userUnit||1));
+  const ascent=clamp(Number(style?.ascent)||.87,.55,1.25),desc=Math.max(.12,Math.min(.45,Math.abs(Number(style?.descent)||.2)));
+  const baseline=t[5],origin=t[4],padding=Math.min(.8,Math.max(.25,fontSize*.045));
+  const runY=baseline-fontSize*ascent-padding;
+  const runH=fontSize*(ascent+desc)+padding*2;
+  if(p.x<origin-3||p.x>origin+advance+3||p.y<runY-3||p.y>runY+runH+3)return null;
+  const baseStyle={fontChoice:'auto',sourceFont:profile,fontSize,bold:profile.bold,italic:profile.italic};
+  const fullMeasured=lineMeasure(baseStyle,item.str).width;
+  const sourceScale=clamp(advance/Math.max(1,fullMeasured),.55,1.85);
+  const prefixWidth=prefix=>lineMeasure(baseStyle,prefix).width*advance/Math.max(1,fullMeasured);
+  function build(text,x,width){
+    return {text,x:x-padding,y:runY,w:Math.max(1,width+padding*2),h:runH,fontSize,
+      sourceFont:profile,bold:profile.bold,italic:profile.italic,sourceScale,baselineOffset:baseline-runY,insetX:padding,
+      align:/^\s*[$€£]?\s*[-(]?[\d.,% )]+\s*$/.test(text)?'right':'left',fit:true};
+  }
+  const full=build(item.str,origin,advance);
+  const matches=[...item.str.matchAll(/\S+/gu)];
+  if(matches.length<2)return full;
+  let best=null,dist=Infinity;
+  for(const match of matches){
+    const l=prefixWidth(item.str.slice(0,match.index)),r=prefixWidth(item.str.slice(0,match.index+match[0].length));
+    const d=p.x<origin+l?origin+l-p.x:p.x>origin+r?p.x-origin-r:0;
+    if(d<dist){dist=d;best=build(match[0],origin+l,Math.max(1,r-l));}
+  }
+  if(!best)return full;
+  best.full=full;
+  return best;
+}
 async function findText(p){
   const view=state.view;
   if(!view)return null;
-  const data=await view.pdfPage.getTextContent();
+  const [data,glyphMaps]=await Promise.all([view.pdfPage.getTextContent(),collectGlyphs(view.pdfPage)]);
   if(state.view!==view)return null;
   const items=[];
   for(const item of data.items){
     if(!item.str?.trim()||!item.transform)continue;
     const t=pdfjs.Util.transform(view.base.transform,item.transform);
-    const h=Math.max(6,Math.hypot(t[2],t[3]));
-    const w=Math.max(5,item.width*view.base.scale);
-    // Common horizontal text. For rotated/skewed text, use manual cover/text tools.
-    if(Math.abs(t[1])>h*.25||Math.abs(t[2])>h*.25)continue;
-    const x=t[4],y=t[5]-h*.92;
-    items.push({x,y,w:w+2,h:h*1.14,text:item.str,fontSize:h});
+    const style=data.styles?.[item.fontName]||{};
+    const fontSize=Math.hypot(t[2],t[3]);
+    const advance=Math.max(1,item.width*view.base.scale*(view.base.userUnit||1));
+    if(p.x<t[4]-4||p.x>t[4]+advance+4||p.y<t[5]-fontSize*1.6-4||p.y>t[5]+fontSize*.6+4)continue;
+    const profile=sourceFontProfile(view.pdfPage,item,style,glyphMaps);
+    const target=makeTarget(item,style,profile,t,view.base,p);
+    if(target)items.push(target);
   }
-  return items.filter(i=>p.x>=i.x-3&&p.x<=i.x+i.w+3&&p.y>=i.y-4&&p.y<=i.y+i.h+4)
-    .sort((a,b)=>a.w*a.h-b.w*b.h)[0]||null;
+  const target=items.sort((a,b)=>a.w*a.h-b.w*b.h)[0]||null;
+  if(target){
+    Object.assign(target,detectColors(target,view));
+    if(target.full)Object.assign(target.full,detectColors(target.full,view));
+  }
+  return target;
 }
-function readStyles(){return {fontSize:clamp(Number($('fontSize').value)||12,6,144),color:$('textColor').value,bold:$('bold').checked}}
+function optionsHTML(){
+  return '<option value="auto">Automática / original</option>'+fontOptions.map(f=>'<option value="'+f+'">'+f+'</option>').join('');
+}
+function installFontControls(){
+  const side=$('styleFields'),font=document.createElement('div');
+  font.innerHTML='<label for="fontChoice">Tipo de letra</label><select id="fontChoice" style="width:100%;border:1px solid #d9e0e8;border-radius:6px;padding:8px;background:#fff;color:#1b2b40">'+optionsHTML()+'</select><p id="fontNote" style="font-size:11px;color:#66758a;margin:6px 0 10px">Fuente automática</p>';
+  side.prepend(font);
+  const italic=document.createElement('label');italic.className='check-label';italic.innerHTML='<input id="italic" type="checkbox"> Cursiva';side.append(italic);
+  $('fontSize').min='3';$('fontSize').max='300';$('fontSize').step='0.1';
+  const block=document.createElement('div');
+  block.id='textStyleDialog';
+  block.innerHTML='<label for="dialogFontChoice">Tipo de letra</label><select id="dialogFontChoice" style="width:100%;border:1px solid #d9e0e8;border-radius:6px;padding:9px;background:#fff;color:#1b2b40">'+optionsHTML()+'</select><p id="dialogFontNote" style="font-size:12px;color:#215ea8;margin:8px 0"></p><div style="display:grid;grid-template-columns:1fr 1fr;gap:12px"><div><label for="dialogFontSize">Tamaño (pt)</label><input id="dialogFontSize" type="number" min="3" max="300" step="0.1" value="12" style="width:100%;padding:8px;border:1px solid #d9e0e8;border-radius:6px"></div><div><label for="dialogTextColor">Color</label><input id="dialogTextColor" type="color" value="#111827" style="width:100%;height:34px;border:1px solid #d9e0e8;border-radius:6px"></div></div><div style="display:flex;gap:18px"><label class="check-label"><input id="dialogBold" type="checkbox"> Negrita</label><label class="check-label"><input id="dialogItalic" type="checkbox"> Cursiva</label></div><div id="replaceOptions" class="hidden" style="border-top:1px solid #d9e0e8;margin-top:8px;padding-top:5px"><label class="check-label" id="fullRunLabel"><input id="fullRun" type="checkbox"> Editar fragmento completo</label><label class="check-label"><input id="fitText" type="checkbox" checked> Ajustar al espacio original</label><label for="alignText">Alineación</label><select id="alignText" style="width:100%;padding:8px;border:1px solid #d9e0e8;border-radius:6px"><option value="left">Izquierda</option><option value="center">Centro</option><option value="right">Derecha</option></select></div>';
+  $('replaceWarning').before(block);
+  $('replaceWarning').textContent='Se conserva la apariencia mediante una corrección visual. La fuente incrustada solo se usa si dispone de los caracteres nuevos; de lo contrario se usa una fuente similar. No elimina de forma segura el texto anterior.';
+  $('textDialog').style.maxHeight='90dvh';
+  $('textDialog').style.overflow='auto';
+  for(const id of ['dialogFontChoice','dialogFontSize','dialogTextColor','dialogBold','dialogItalic','textValue'])$(id).addEventListener('input',updateDialogFontNote);
+  $('fullRun').addEventListener('change',()=>{
+    if(!textTarget?.word)return;
+    const target=$('fullRun').checked?textTarget.word.full:textTarget.word;
+    if(!target)return;
+    textTarget.target=target;textTarget.point={x:target.x,y:target.y};
+    $('textValue').value=target.text;
+    setStyleControls('dialog',{...target,fontChoice:'auto'},target.sourceFont);
+    $('alignText').value=target.align;
+    updateDialogFontNote();
+  });
+}
+function getStyleIds(area){
+  return area==='dialog'?{choice:'dialogFontChoice',size:'dialogFontSize',color:'dialogTextColor',bold:'dialogBold',italic:'dialogItalic',note:'dialogFontNote'}:
+    {choice:'fontChoice',size:'fontSize',color:'textColor',bold:'bold',italic:'italic',note:'fontNote'};
+}
+function setStyleControls(area,op,source){
+  const ids=getStyleIds(area);
+  $(ids.choice).value=op.fontChoice||'auto';
+  if(!$(ids.choice).value)$(ids.choice).value='auto';
+  $(ids.size).value=Number((op.fontSize||12).toFixed(2));
+  $(ids.color).value=op.color||'#111827';
+  $(ids.bold).checked=!!op.bold;$(ids.italic).checked=!!op.italic;
+  $(ids.note).textContent=source?'Detectada: '+source.name+(source.embeddedReady?' · fuente incrustada disponible':' · familia equivalente'):'Selecciona una familia o usa la automática.';
+  if(area==='side')$('colorLabel').textContent=$(ids.color).value;
+}
+function readStyles(area='side'){
+  const ids=getStyleIds(area);
+  return {fontSize:clamp(Number($(ids.size).value)||12,3,300),color:$(ids.color).value,bold:$(ids.bold).checked,italic:$(ids.italic).checked,fontChoice:$(ids.choice).value||'auto'};
+}
+function updateDialogFontNote(){
+  const f=textTarget?.target?.sourceFont,style=readStyles('dialog');
+  if(!f){$('dialogFontNote').textContent='La fuente se aplicará al texto nuevo.';return;}
+  if(style.fontChoice!=='auto'){$('dialogFontNote').textContent='Fuente elegida: '+style.fontChoice;return;}
+  const exact=canDisplayExact(f,$('textValue').value,style.bold,style.italic);
+  $('dialogFontNote').textContent='Detectada: '+f.name+' · '+(exact?'glifos de la fuente incrustada':'se utilizará '+f.family+' o su equivalente');
+}
 function promptText(point,target=null){
-  textTarget={pageId:page().id,point,target};
+  textTarget={pageId:page().id,point,target,word:target};
   $('textDialogTitle').textContent=target?'Corregir texto':'Agregar texto';
   $('textValue').value=target?.text||'';
   $('replaceWarning').classList.toggle('hidden',!target);
-  if(target)$('fontSize').value=Math.round(clamp(target.fontSize,6,144));
+  $('replaceOptions').classList.toggle('hidden',!target);
+  $('fullRunLabel').classList.toggle('hidden',!target?.full);
+  $('fullRun').checked=false;$('fitText').checked=true;$('alignText').value=target?.align||'left';
+  setStyleControls('dialog',target?{...target,fontChoice:'auto'}:readStyles(),target?.sourceFont);
+  updateDialogFontNote();
   $('textDialog').showModal();$('textValue').focus();$('textValue').select();
 }
 async function onPointerDown(e){
@@ -486,8 +725,11 @@ $('textForm').onsubmit=e=>{
   if(!textTarget||page()?.id!==textTarget.pageId)return;
   const text=$('textValue').value;if(!text.trim())return;
   const target=textTarget.target;
-  const op={kind:target?'replace':'text',...textTarget.point,...readStyles(),text};
-  if(target){op.coverW=target.w;op.coverH=target.h;}
+  const op={kind:target?'replace':'text',...textTarget.point,...readStyles('dialog'),text};
+  if(target){
+    Object.assign(op,{coverW:target.w,coverH:target.h,sourceFont:target.sourceFont,sourceScale:target.sourceScale,
+      baselineOffset:target.baselineOffset,insetX:target.insetX,background:target.background,fit:$('fitText').checked,align:$('alignText').value});
+  }
   $('textDialog').close();addOp(op);textTarget=null;
 };
 $('applyEdit').onclick=()=>{
@@ -508,4 +750,4 @@ drop.addEventListener('drop',e=>void addFiles([...e.dataTransfer.files].filter(f
 let resizeTimer;
 window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(page()&&state.zoom==='fit'&&!state.busy)void renderPage();},200);});
 window.addEventListener('beforeunload',e=>{if(state.pages.some(p=>p.ops.length)){e.preventDefault();e.returnValue='';}});
-refreshControls();setMode('select');
+installFontControls();refreshControls();setMode('select');
