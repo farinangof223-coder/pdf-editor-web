@@ -5,14 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'">
 <meta name="description" content="Editor PDF privado en el navegador. Edita, firma, organiza y exporta tus documentos.">
-<title>PDF Editor Pro · Edición por renglón v4</title>
+<title>PDF Editor Pro · Edición nativa v5</title>
 <link rel="stylesheet" href="./styles.css">
-<script type="module" src="./app_renglon_v4.js"></script>
+<script type="module" src="./app_nativa_v5.js"></script>
 <style>#inlinePdfText::selection{background:rgba(61,126,224,.25);color:transparent}#inlinePdfText:focus-visible{outline:1.5px solid #2469c6;outline-offset:0}</style>
 </head>
 <body>
 <header class="header">
-  <a class="brand" href="./"><span class="brand-mark">PDF</span><span>Editor <strong>Pro</strong></span><span style="font-size:11px;color:#c6d3e3;letter-spacing:0;white-space:nowrap">Renglón v4</span></a>
+  <a class="brand" href="./"><span class="brand-mark">PDF</span><span>Editor <strong>Pro</strong></span><span style="font-size:11px;color:#c6d3e3;letter-spacing:0;white-space:nowrap">Nativa v5</span></a>
   <div class="doc-title" id="docTitle">Sin documento abierto</div>
   <div class="header-actions">
     <button id="newDoc" class="button subtle">Nuevo</button>
@@ -25,7 +25,7 @@
     <div class="welcome-card">
       <div class="file-mark" aria-hidden="true"><span>PDF</span></div>
       <h1>Edita tus documentos PDF</h1>
-      <p>Edita renglones directamente en el PDF, agrega firmas y organiza páginas sin enviar tus archivos a internet.</p>
+      <p>Edita el texto original de PDF compatibles, agrega firmas y organiza páginas sin enviar tus archivos a internet.</p>
       <button class="button primary large" id="welcomeOpen">Seleccionar PDF <span aria-hidden="true">↗</span></button>
       <p class="hint">O arrastra uno o varios archivos PDF aquí.</p>
       <div class="privacy"><span class="green-dot"></span> Procesamiento local · Sin cuentas · Sin historial</div>
@@ -35,7 +35,7 @@
     <nav class="toolbar" aria-label="Herramientas de edición">
       <div class="tool-group" id="editTools">
         <button class="tool active" data-mode="select" title="Modo selección"><span>↖</span> Seleccionar</button>
-        <button class="tool" data-mode="replace" title="Haz clic en un texto para corregirlo"><span>A✎</span> Corregir texto</button>
+        <button class="tool" data-mode="replace" title="Haz clic en un texto para corregirlo"><span>A✎</span> Editar texto</button>
         <button class="tool" data-mode="text"><span>T</span> Texto</button>
         <button class="tool" data-mode="highlight"><span>▰</span> Resaltar</button>
         <button class="tool" data-mode="whiteout"><span>□</span> Cubrir</button>
