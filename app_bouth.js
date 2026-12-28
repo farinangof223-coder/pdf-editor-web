@@ -25,6 +25,70 @@ const uid = () => crypto.randomUUID ? crypto.randomUUID() : Math.random().toStri
 const clamp = (n,a,b) => Math.min(b, Math.max(a,n));
 const normAngle = n => ((n % 360) + 360) % 360;
 
+const undoStack=[],redoStack=[],sessionSources=new Set(),HISTORY_LIMIT=50;
+function captureHistory(){
+  return {pages:state.pages.map(p=>({page:p,rotation:p.rotation,ops:p.ops.map(op=>({...op}))})),currentId:page()?.id||null,current:state.current,selection:state.selection,mode:state.mode,zoom:state.zoom};
+}
+function updateHistoryControls(){
+  if($('undoBtn'))$('undoBtn').disabled=state.busy||!undoStack.length;
+  if($('redoBtn'))$('redoBtn').disabled=state.busy||!redoStack.length;
+}
+function recordUndo(label,before=captureHistory()){
+  undoStack.push({label,before});if(undoStack.length>HISTORY_LIMIT)undoStack.shift();
+  redoStack.length=0;updateHistoryControls();
+}
+function clearHistory(){undoStack.length=0;redoStack.length=0;updateHistoryControls();}
+async function restoreHistory(snapshot){
+  const previous=page(),rotation=previous?.rotation,previousView=state.view;
+  // Page objects and source references stay alive; editable ops are cloned again
+  // so future actions cannot mutate the frozen snapshot.
+  state.pages=snapshot.pages.map(entry=>{
+    const p=entry.page;p.rotation=entry.rotation;p.ops=entry.ops.map(op=>({...op}));p.flowPreview=null;return p;
+  });
+  const index=state.pages.findIndex(p=>p.id===snapshot.currentId);
+  state.current=index>=0?index:clamp(snapshot.current||0,0,Math.max(0,state.pages.length-1));
+  state.pendingImage=null;state.draft=null;gesture=null;inlineRequest++;
+  const reuse=!!(page()&&previous?.id===page().id&&rotation===page().rotation&&previousView?.id===page().id);
+  if(!reuse)state.view=null;
+  const mode=['replace','text','select'].includes(snapshot.mode)?snapshot.mode:'select';
+  setMode(mode);state.selection=page()?.ops.some(op=>op.id===snapshot.selection)?snapshot.selection:null;
+  refreshControls();
+  if(!page()){
+    state.view=null;$('pageList').replaceChildren();
+    for(const id of ['pdfCanvas','editCanvas']){$(id).width=1;$(id).height=1;}
+  }else{
+    // Keep the same scroll and zoom for single-page edits; re-render if the
+    // restored page or its rotation changed.
+    if(reuse)drawOverlay();else await renderPage();
+    void refreshThumbs();
+  }
+}
+async function historyAction(redo=false){
+  if(state.busy||gesture)return false;
+  // Clicking an undo button first commits the inline field; keyboard Ctrl+Z
+  // inside an inline text field is still handled by the browser.
+  finishInline(true);
+  const from=redo?redoStack:undoStack,to=redo?undoStack:redoStack;
+  if(!from.length){toast(redo?'No hay cambios para rehacer.':'No hay cambios para deshacer.');return false;}
+  const entry=from.pop(),current=captureHistory();
+  to.push({label:entry.label,before:current});if(to.length>HISTORY_LIMIT)to.shift();
+  clearExportResult();busy(true);
+  try{
+    await restoreHistory(entry.before);
+    const message=(redo?'Rehecho: ':'Deshecho: ')+entry.label;
+    status(message);toast(message);return true;
+  }finally{busy(false);refreshControls();}
+}
+function handleHistoryKey(event){
+  if(event.defaultPrevented||event.altKey||(!event.ctrlKey&&!event.metaKey)||state.busy||gesture||inlineEditor)return;
+  const key=String(event.key||'').toLowerCase();
+  if(key!=='z'&&key!=='y')return;
+  const focus=event.target;
+  if(focus?.isContentEditable||focus?.closest?.('input,textarea,select,[contenteditable="true"]')||/^(INPUT|TEXTAREA|SELECT)$/i.test(focus?.tagName||'')||document.querySelector?.('dialog[open]'))return;
+  event.preventDefault();void historyAction(key==='y'||event.shiftKey);
+}
+
+
 function toast(message) {
   $('toast').textContent=message;
   $('toast').classList.remove('hidden');
@@ -32,7 +96,7 @@ function toast(message) {
 }
 function status(message) {$('status').textContent=message;}
 function busy(value) {
-  state.busy=value;
+  state.busy=value;updateHistoryControls();
   for(const id of ['exportBtn','extractBtn','printBtn','openBtn','appendBtn','newDoc','blankBtn']) $(id).disabled=value || (['exportBtn','extractBtn','printBtn'].includes(id)&&!page());
 }
 function refreshControls() {
@@ -46,7 +110,7 @@ function refreshControls() {
   $('nextPage').disabled=$('moveDown').disabled=state.current>=count-1;
   $('deletePage').disabled=$('rotateBtn').disabled=!exists;
   for (const id of ['exportBtn','extractBtn','printBtn']) $(id).disabled=!exists||state.busy;
-  updateProperties();
+  updateProperties();updateHistoryControls();
 }
 function setMode(mode) {
   finishInline(true);inlineRequest++;
@@ -92,9 +156,11 @@ async function addFiles(files,kind) {
       await releaseSources();
       state.pages=additions;state.current=0;state.zoom='fit';
     }else{
+      finishInline(true);recordUndo('Agregar PDF');
       const start=state.pages.length;
       state.pages.push(...additions);state.current=start;
     }
+    for(const p of additions)sessionSources.add(p.source);
     state.selection=null;state.view=null;setMode('select');refreshControls();
     await refreshThumbs();await renderPage();
     if(failures.length)toast('No se abrieron: '+failures.join(', '));
@@ -107,7 +173,9 @@ async function releaseSources(){
   if(renderTask){try{renderTask.cancel()}catch{}}
   state.renderNumber++;
   state.view=null;
-  const sources=new Set(state.pages.map(p=>p.source));
+  const sources=new Set([...sessionSources,...state.pages.map(p=>p.source)]);
+  for(const entry of [...undoStack,...redoStack])for(const p of entry.before.pages)sources.add(p.page.source);
+  clearHistory();sessionSources.clear();
   await Promise.allSettled([...sources].map(s=>s.doc.destroy()));
 }
 async function clearDocument() {
@@ -125,7 +193,7 @@ async function addBlank(){
     const doc=await PDFDocument.create();
     doc.addPage([595.28,841.89]);
     const source=await loadSource(await doc.save(),'Página en blanco.pdf');
-    clearExportResult();state.pages.splice(state.current+1,0,...sourcePages(source));state.current++;
+    finishInline(true);recordUndo('Agregar página en blanco');clearExportResult();sessionSources.add(source);state.pages.splice(state.current+1,0,...sourcePages(source));state.current++;
     state.selection=null;refreshControls();await refreshThumbs();await renderPage();
   }catch(e){console.error(e);toast('No se pudo agregar la página.');}
   finally{busy(false);}
@@ -209,7 +277,7 @@ async function refreshThumbs(){
 }
 async function goto(index){
   if(state.busy||index<0||index>=state.pages.length)return;
-  state.current=index;state.selection=null;state.draft=null;
+  finishInline(true);state.current=index;state.selection=null;state.draft=null;
   refreshControls();
   for(const b of $('pageList').children)b.classList.toggle('selected',b.dataset.pageId===page().id);
   await renderPage();
@@ -217,23 +285,27 @@ async function goto(index){
 async function movePage(step){
   const target=state.current+step;
   if(target<0||target>=state.pages.length||state.busy)return;
-  clearExportResult();
+  finishInline(true);recordUndo('Mover página');clearExportResult();
   [state.pages[state.current],state.pages[target]]=[state.pages[target],state.pages[state.current]];
   state.current=target;refreshControls();await refreshThumbs();await renderPage();
 }
 async function rotatePage(){
   if(!page()||state.busy)return;
-  clearExportResult();page().rotation=normAngle(page().rotation+90);
+  finishInline(true);recordUndo('Rotar página');clearExportResult();page().rotation=normAngle(page().rotation+90);
   await refreshThumbs();await renderPage();
 }
 async function deletePage(){
   if(!page()||state.busy)return;
   if(!confirm('¿Eliminar esta página del documento?'))return;
-  if(state.pages.length===1){await releaseSources();state.pages=[];state.current=0;state.selection=null;refreshControls();return;}
-  clearExportResult();const removed=state.pages.splice(state.current,1)[0];
-  if(!state.pages.some(p=>p.source===removed.source))await removed.source.doc.destroy().catch(()=>{});
-  state.current=Math.min(state.current,state.pages.length-1);
-  state.selection=null;refreshControls();await refreshThumbs();await renderPage();
+  finishInline(true);recordUndo('Eliminar página');clearExportResult();
+  const removed=state.pages.splice(state.current,1)[0];sessionSources.add(removed.source);
+  state.current=Math.max(0,Math.min(state.current,state.pages.length-1));state.selection=null;state.view=null;
+  if(!state.pages.length){
+    if(renderTask){try{renderTask.cancel()}catch{}}state.renderNumber++;$('pageList').replaceChildren();
+    for(const id of ['pdfCanvas','editCanvas']){$(id).width=1;$(id).height=1;}
+    refreshControls();return;
+  }
+  refreshControls();await refreshThumbs();await renderPage();
 }
 // La fuente incrustada se usa cuando PDF.js puede mostrar todos los glifos
 // del nuevo texto. En caso contrario, se conserva la familia y el estilo más
@@ -421,7 +493,7 @@ function selectOp(op){
 }
 function addOp(op){
   if(!page())return;
-  clearExportResult();op.id=uid();page().ops.push(op);setMode('select');state.selection=op.id;updateProperties();drawOverlay();void refreshThumbs();
+  recordUndo(op.kind==='image'?'Insertar imagen':op.kind==='highlight'?'Resaltar texto':op.kind==='whiteout'?'Cubrir área':'Agregar edición');clearExportResult();op.id=uid();page().ops.push(op);setMode('select');state.selection=op.id;updateProperties();drawOverlay();void refreshThumbs();
 }
 function localPoint(event){
   if(!state.view)return null;
@@ -913,11 +985,13 @@ function finishInline(commit=false){
   if(existingId){
     const existing=destination.ops.find(o=>o.id===existingId);
     if(existing&&value!==original){
+      recordUndo('Editar texto');
       if(!value&&existing.kind==='text'){destination.ops=destination.ops.filter(o=>o.id!==existingId);state.selection=null;}
       else{existing.text=value;state.selection=existingId;}
       changed=true;
     }else if(existing)state.selection=existingId;
   }else if((op.kind==='replace'&&value!==original)||(op.kind==='text'&&value.trim())){
+    recordUndo(op.kind==='replace'?'Editar texto':'Agregar texto');
     const final={...op,text:value,id:uid()};
     destination.ops.push(final);
     if(page()?.id===pageId)state.selection=final.id;
@@ -927,7 +1001,7 @@ function finishInline(commit=false){
     const problem=multilineProblem({...op,text:value},state.selection||existingId);
     if(problem){status('Corrige esta edición antes de exportar: '+problem);toast(problem);}
     else status(modeInfo[state.mode][1]);}
-  if(changed)void refreshThumbs();
+  if(changed){clearExportResult();void refreshThumbs();}
 }
 // Ubica el cursor en el carácter más cercano al clic sin seleccionar todo el renglón.
 function caretAtPoint(op,point){
@@ -1022,12 +1096,12 @@ async function onPointerDown(e){
   if(mode==='select'){
     const current=selected(),handle=hitImageHandle(p,current);
     if(handle){
-      gesture={mode:'resizeImage',op:current,handle,origin:{x:current.x,y:current.y,w:current.w,h:current.h},moved:false,pointer:e.pointerId};
+      gesture={mode:'resizeImage',op:current,handle,origin:{x:current.x,y:current.y,w:current.w,h:current.h},before:captureHistory(),moved:false,pointer:e.pointerId};
       $('editCanvas').setPointerCapture(e.pointerId);return;
     }
     const op=hitOp(p);selectOp(op);
     if(!op||op.kind==='replace')return;
-    gesture={mode,op,start:p,origin:{x:op.x,y:op.y},moved:false,pointer:e.pointerId};
+    gesture={mode,op,start:p,origin:{x:op.x,y:op.y},before:captureHistory(),moved:false,pointer:e.pointerId};
   }else{
     state.draft={kind:mode,x:p.x,y:p.y,w:0,h:0};
     gesture={mode,start:p,pointer:e.pointerId};
@@ -1064,11 +1138,17 @@ function onPointerUp(e){
   if(!gesture||gesture.pointer!==e.pointerId)return;
   const g=gesture;gesture=null;
   if($('editCanvas').hasPointerCapture(e.pointerId))$('editCanvas').releasePointerCapture(e.pointerId);
-  if(g.mode==='select'||g.mode==='resizeImage'){if(g.moved){updateProperties();void refreshThumbs();}drawOverlay();return;}
+  if(g.mode==='select'||g.mode==='resizeImage'){
+    if(g.moved&&Object.keys(g.origin).some(k=>g.op[k]!==g.origin[k])){
+      recordUndo(g.mode==='resizeImage'?'Cambiar tamaño de imagen':'Mover edición',g.before);
+      updateProperties();void refreshThumbs();
+    }
+    drawOverlay();return;
+  }
   const draft=state.draft;state.draft=null;
   if(draft&&draft.w>2&&draft.h>2)addOp(draft);else drawOverlay();
 }
-function onPointerCancel(){if(gesture?.mode==='resizeImage')Object.assign(gesture.op,gesture.origin);gesture=null;state.draft=null;updateProperties();drawOverlay();}
+function onPointerCancel(){if(gesture?.mode==='resizeImage'||gesture?.mode==='select')Object.assign(gesture.op,gesture.origin);gesture=null;state.draft=null;updateProperties();drawOverlay();}
 async function loadImage(file){
   if(!file)return;
   if(file.size>25*1024*1024){toast('Selecciona una imagen de menos de 25 MB.');return;}
@@ -1730,15 +1810,17 @@ $('clearSign').onclick=clearSignature;$('useSign').onclick=()=>void useSignature
 $('applyEdit').onclick=()=>{
   const op=selected();if(!op)return;
   if(op.kind==='replace'){const problem=multilineProblem({...op,text:$('opText').value},op.id);if(problem){toast(problem);status(problem);return;}}
+  const before=captureHistory(),old={...op};
   if(op.kind==='text'||op.kind==='replace'){if(op.kind==='text'&&!$('opText').value.trim()){toast('Introduce un texto.');return;}Object.assign(op,readStyles(),{text:$('opText').value});if(op.kind==='replace'){op.fit=$('inlineFit').checked;op.align=$('inlineAlign').value;}}
   else{op.w=clamp(Number($('opWidth').value)||op.w,1,Math.max(1,state.view.base.width-op.x));op.h=clamp(Number($('opHeight').value)||op.h,1,Math.max(1,state.view.base.height-op.y));}
+  if(Object.keys(op).some(k=>!Object.is(op[k],old[k])))recordUndo('Modificar edición',before);
   clearExportResult();updateProperties();drawOverlay();void refreshThumbs();toast('Edición actualizada.');
 };
 $('removeEdit').onclick=removeSelectedEdit;
 $('textColor').oninput=()=>{$('colorLabel').textContent=$('textColor').value;};
 function removeSelectedEdit(){
   const op=selected();if(!op||state.busy)return false;
-  clearExportResult();page().ops=page().ops.filter(item=>item.id!==op.id);state.selection=null;
+  recordUndo(op.kind==='image'?'Eliminar imagen':'Eliminar edición');clearExportResult();page().ops=page().ops.filter(item=>item.id!==op.id);state.selection=null;
   gesture=null;updateProperties();drawOverlay();void refreshThumbs();
   status(op.kind==='image'?'Imagen eliminada.':modeInfo[state.mode][1]);return true;
 }
@@ -1751,6 +1833,8 @@ function handleDeleteImageKey(event){
   event.preventDefault();removeSelectedEdit();
 }
 window.addEventListener('keydown',handleDeleteImageKey);
+window.addEventListener('keydown',handleHistoryKey);
+$('undoBtn').onclick=()=>void historyAction(false);$('redoBtn').onclick=()=>void historyAction(true);
 const editor=$('editCanvas');editor.addEventListener('pointerdown',onPointerDown);editor.addEventListener('pointermove',onPointerMove);editor.addEventListener('pointerup',onPointerUp);editor.addEventListener('pointercancel',onPointerCancel);
 editor.addEventListener('dblclick',e=>{if(state.mode!=='select'||!page()||!state.view)return;const point=localPoint(e),op=point&&hitOp(point);if(op&&(op.kind==='text'||op.kind==='replace')){e.preventDefault();gesture=null;beginInline(point,null,op);}});
 const drop=$('welcome');
@@ -1759,5 +1843,5 @@ for(const ev of ['dragleave','drop'])drop.addEventListener(ev,e=>{e.preventDefau
 drop.addEventListener('drop',e=>void addFiles([...e.dataTransfer.files].filter(f=>/\.pdf$/i.test(f.name)||f.type==='application/pdf'),'open'));
 let resizeTimer;
 window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(page()&&state.zoom==='fit'&&!state.busy)void renderPage();},200);});
-window.addEventListener('beforeunload',e=>{if(state.pages.some(p=>p.ops.length)){e.preventDefault();e.returnValue='';}});
+window.addEventListener('beforeunload',e=>{if(undoStack.length||state.pages.some(p=>p.ops.length)){e.preventDefault();e.returnValue='';}});
 installFontControls();refreshControls();setMode('select');
