@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'">
+<meta name="description" content="Editor PDF privado en el navegador. Edita, firma, organiza y exporta tus documentos.">
+<title>PDF Editor Pro</title>
+<link rel="stylesheet" href="./styles.css">
+<script type="module" src="./app.js"></script>
+</head>
+<body>
+<header class="header">
+  <a class="brand" href="./"><span class="brand-mark">PDF</span><span>Editor <strong>Pro</strong></span></a>
+  <div class="doc-title" id="docTitle">Sin documento abierto</div>
+  <div class="header-actions">
+    <button id="newDoc" class="button subtle">Nuevo</button>
+    <button id="openBtn" class="button subtle">Abrir PDF</button>
+    <button id="exportBtn" class="button primary" disabled>Descargar PDF <span aria-hidden="true">↓</span></button>
+  </div>
+</header>
+<main>
+  <section class="welcome" id="welcome">
+    <div class="welcome-card">
+      <div class="file-mark" aria-hidden="true"><span>PDF</span></div>
+      <h1>Edita tus documentos PDF</h1>
+      <p>Corrige textos, agrega firmas y organiza páginas sin enviar tus archivos a internet.</p>
+      <button class="button primary large" id="welcomeOpen">Seleccionar PDF <span aria-hidden="true">↗</span></button>
+      <p class="hint">O arrastra uno o varios archivos PDF aquí.</p>
+      <div class="privacy"><span class="green-dot"></span> Procesamiento local · Sin cuentas · Sin historial</div>
+    </div>
+  </section>
+  <section class="workspace hidden" id="workspace">
+    <nav class="toolbar" aria-label="Herramientas de edición">
+      <div class="tool-group" id="editTools">
+        <button class="tool active" data-mode="select" title="Modo selección"><span>↖</span> Seleccionar</button>
+        <button class="tool" data-mode="replace" title="Haz clic en un texto para corregirlo"><span>A✎</span> Corregir texto</button>
+        <button class="tool" data-mode="text"><span>T</span> Texto</button>
+        <button class="tool" data-mode="highlight"><span>▰</span> Resaltar</button>
+        <button class="tool" data-mode="whiteout"><span>□</span> Cubrir</button>
+        <button class="tool" id="imageBtn"><span>▧</span> Imagen</button>
+        <button class="tool" id="signatureBtn"><span>✍</span> Firma</button>
+      </div>
+      <div class="tool-group right">
+        <button class="tool" id="printBtn" title="Abrir la vista PDF para imprimir"><span>▤</span> Imprimir</button>
+      </div>
+    </nav>
+    <div class="editor-grid">
+      <aside class="pages-panel">
+        <div class="panel-heading"><h2>Páginas <span id="pageCount" class="page-count"></span></h2><button id="appendBtn" title="Combinar otro PDF" class="icon-btn">+ PDF</button></div>
+        <div class="page-list" id="pageList" role="list"></div>
+        <div class="page-actions">
+          <button id="blankBtn" class="button neutral full">+ Página en blanco</button>
+          <div class="action-row"><button id="moveUp" title="Mover página hacia arriba">↑</button><button id="moveDown" title="Mover página hacia abajo">↓</button><button id="rotateBtn" title="Rotar página 90 grados">↻</button><button id="deletePage" title="Eliminar página">✕</button></div>
+          <button id="extractBtn" class="button neutral full">Extraer página</button>
+        </div>
+      </aside>
+      <section class="viewer">
+        <div class="viewer-heading">
+          <div class="page-navigation"><button id="prevPage" class="icon-btn" aria-label="Página anterior">‹</button><span id="pageLabel">1 / 1</span><button id="nextPage" class="icon-btn" aria-label="Página siguiente">›</button></div>
+          <div class="zoom-control"><button id="zoomOut" class="icon-btn" aria-label="Alejar">−</button><span id="zoomLabel">100%</span><button id="zoomIn" class="icon-btn" aria-label="Acercar">+</button><button id="fitBtn" class="icon-btn" title="Ajustar ancho">Ajustar</button></div>
+        </div>
+        <div class="scroll-area" id="scrollArea">
+          <div class="paper" id="paper"><canvas id="pdfCanvas"></canvas><canvas id="editCanvas" aria-label="Página del PDF. Usa la herramienta seleccionada para editar."></canvas></div>
+        </div>
+        <div class="viewer-status" id="status" role="status">Selecciona una herramienta para editar.</div>
+      </section>
+      <aside class="properties">
+        <div class="panel-heading"><h2>Propiedades</h2></div>
+        <div class="prop-content">
+          <div class="mode-card"><span id="modeTag" class="mode-tag">Selección</span><p id="modeHelp">Selecciona una edición sobre el documento para modificarla o eliminarla.</p></div>
+          <div id="styleFields">
+            <label for="fontSize">Tamaño de texto</label>
+            <div class="field-row"><input id="fontSize" type="number" min="6" max="144" value="12"><span>pt</span></div>
+            <label for="textColor">Color de texto</label>
+            <div class="field-row"><input id="textColor" type="color" value="#111827"><span id="colorLabel">Negro</span></div>
+            <label class="check-label"><input id="bold" type="checkbox"> Negrita</label>
+          </div>
+          <div id="opEditor" class="hidden">
+            <h3>Edición seleccionada</h3>
+            <label id="textEditLabel" for="opText">Contenido</label>
+            <textarea id="opText" rows="4"></textarea>
+            <div id="sizeFields">
+              <label for="opWidth">Ancho (pt)</label><input id="opWidth" type="number" min="1" max="2000">
+              <label for="opHeight">Alto (pt)</label><input id="opHeight" type="number" min="1" max="2000">
+            </div>
+            <button id="applyEdit" class="button primary full">Aplicar cambios</button>
+            <button id="removeEdit" class="button danger full">Eliminar edición</button>
+          </div>
+          <div class="edit-list-heading"><h3>Ediciones de esta página</h3><span id="editCount">0</span></div>
+          <div id="editList" class="edit-list"></div>
+          <div class="notice"><span class="small-lock">◉</span><p>Los PDF permanecen en tu dispositivo. Al cerrar o iniciar un documento nuevo, se descartan las ediciones de esta sesión.</p></div>
+        </div>
+      </aside>
+    </div>
+  </section>
+</main>
+<input type="file" id="fileInput" accept="application/pdf,.pdf" multiple hidden>
+<input type="file" id="imageInput" accept="image/png,image/jpeg,image/webp" hidden>
+<dialog id="textDialog">
+  <form id="textForm"><div class="dialog-heading"><h2 id="textDialogTitle">Agregar texto</h2><button type="button" class="icon-btn close-dialog" aria-label="Cerrar">✕</button></div>
+    <label for="textValue">Texto</label><textarea id="textValue" rows="4" required></textarea>
+    <p id="replaceWarning" class="warning hidden">La corrección cubre el texto original y superpone el nuevo. No elimina el contenido original del archivo; no es una herramienta de censura segura.</p>
+    <div class="dialog-actions"><button type="button" class="button neutral close-dialog">Cancelar</button><button type="submit" class="button primary">Aplicar</button></div>
+  </form>
+</dialog>
+<dialog id="signatureDialog">
+  <div class="dialog-heading"><h2>Dibujar firma</h2><button type="button" class="icon-btn close-dialog" aria-label="Cerrar">✕</button></div>
+  <p>Dibuja tu firma con el mouse o la pantalla táctil.</p>
+  <canvas id="signatureCanvas" width="680" height="250"></canvas>
+  <div class="dialog-actions"><button id="clearSign" class="button neutral">Limpiar</button><button id="useSign" class="button primary">Colocar firma</button></div>
+</dialog>
+<div id="toast" role="status" aria-live="polite" class="toast hidden"></div>
+</body>
+</html>
