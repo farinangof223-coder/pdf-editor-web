@@ -12,13 +12,13 @@ const state = {
 };
 const modeInfo = {
   select: ['Selección','Selecciona una edición sobre la página para modificarla, moverla o eliminarla.'],
-  replace: ['Corregir texto','Haz clic en una palabra o un valor. Se detectarán la fuente, el tamaño, el estilo y el color del original.'],
-  text: ['Texto','Haz clic en el punto de la página donde quieras escribir.'],
+  replace: ['Corregir texto','Haz clic en una palabra o valor y escribe directamente. Shift + clic selecciona el fragmento completo. Enter confirma; Esc cancela.'],
+  text: ['Texto','Haz clic en el punto de la página y escribe directamente. Enter confirma; Esc cancela.'],
   highlight: ['Resaltar','Arrastra sobre el área que deseas resaltar.'],
   whiteout: ['Cubrir','Arrastra para cubrir un área con blanco. Esto no es una censura segura.'],
   image: ['Imagen o firma','Haz clic en la página para colocar la imagen. Puedes ajustar el tamaño después.']
 };
-let renderTask, toastTimer, gesture, textTarget, signDrawing = false, signHasInk = false;
+let renderTask, toastTimer, gesture, inlineEditor=null, inlineRequest=0, signDrawing = false, signHasInk = false;
 const page = () => state.pages[state.current];
 const selected = () => page()?.ops.find(op => op.id === state.selection);
 const uid = () => crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
@@ -49,6 +49,7 @@ function refreshControls() {
   updateProperties();
 }
 function setMode(mode) {
+  finishInline(true);inlineRequest++;
   state.mode=mode;
   state.selection=null;
   state.draft=null;
@@ -100,6 +101,7 @@ async function addFiles(files,kind) {
   }finally{busy(false);refreshControls();}
 }
 async function releaseSources(){
+  finishInline(false);inlineRequest++;
   if(renderTask){try{renderTask.cancel()}catch{}}
   state.renderNumber++;
   state.view=null;
@@ -145,6 +147,7 @@ function canvasSize(canvas,view,ratio){
   canvas.style.width=view.width+'px';canvas.style.height=view.height+'px';
 }
 async function renderPage(){
+  finishInline(true);inlineRequest++;
   if(!page())return;
   const num=++state.renderNumber,p=page();state.view=null;
   if(renderTask){try{renderTask.cancel()}catch{}try{await renderTask.promise}catch{}}
@@ -342,6 +345,7 @@ function updateProperties(){
     const b=document.createElement('button');b.className='edit-item'+(a.id===state.selection?' selected':'');b.textContent=editLabel(a);b.addEventListener('click',()=>selectOp(a));$('editList').append(b);
   }
   $('opEditor').classList.toggle('hidden',!op);
+  if($('inlineStyleOptions'))$('inlineStyleOptions').classList.toggle('hidden',op?.kind!=='replace');
   if(!op)return;
   const isText=op.kind==='text'||op.kind==='replace';
   $('textEditLabel').classList.toggle('hidden',!isText);$('opText').classList.toggle('hidden',!isText);
@@ -514,75 +518,134 @@ function installFontControls(){
   font.innerHTML='<label for="fontChoice">Tipo de letra</label><select id="fontChoice" style="width:100%;border:1px solid #d9e0e8;border-radius:6px;padding:8px;background:#fff;color:#1b2b40">'+optionsHTML()+'</select><p id="fontNote" style="font-size:11px;color:#66758a;margin:6px 0 10px">Fuente automática</p>';
   side.prepend(font);
   const italic=document.createElement('label');italic.className='check-label';italic.innerHTML='<input id="italic" type="checkbox"> Cursiva';side.append(italic);
+  const align=document.createElement('div');align.id='inlineStyleOptions';align.className='hidden';
+  align.innerHTML='<label class="check-label"><input id="inlineFit" type="checkbox" checked> Ajustar al espacio original</label><label for="inlineAlign">Alineación</label><select id="inlineAlign" style="width:100%;padding:8px;border:1px solid #d9e0e8;border-radius:6px"><option value="left">Izquierda</option><option value="center">Centro</option><option value="right">Derecha</option></select>';
+  side.append(align);
   $('fontSize').min='3';$('fontSize').max='300';$('fontSize').step='0.1';
-  const block=document.createElement('div');
-  block.id='textStyleDialog';
-  block.innerHTML='<label for="dialogFontChoice">Tipo de letra</label><select id="dialogFontChoice" style="width:100%;border:1px solid #d9e0e8;border-radius:6px;padding:9px;background:#fff;color:#1b2b40">'+optionsHTML()+'</select><p id="dialogFontNote" style="font-size:12px;color:#215ea8;margin:8px 0"></p><div style="display:grid;grid-template-columns:1fr 1fr;gap:12px"><div><label for="dialogFontSize">Tamaño (pt)</label><input id="dialogFontSize" type="number" min="3" max="300" step="0.1" value="12" style="width:100%;padding:8px;border:1px solid #d9e0e8;border-radius:6px"></div><div><label for="dialogTextColor">Color</label><input id="dialogTextColor" type="color" value="#111827" style="width:100%;height:34px;border:1px solid #d9e0e8;border-radius:6px"></div></div><div style="display:flex;gap:18px"><label class="check-label"><input id="dialogBold" type="checkbox"> Negrita</label><label class="check-label"><input id="dialogItalic" type="checkbox"> Cursiva</label></div><div id="replaceOptions" class="hidden" style="border-top:1px solid #d9e0e8;margin-top:8px;padding-top:5px"><label class="check-label" id="fullRunLabel"><input id="fullRun" type="checkbox"> Editar fragmento completo</label><label class="check-label"><input id="fitText" type="checkbox" checked> Ajustar al espacio original</label><label for="alignText">Alineación</label><select id="alignText" style="width:100%;padding:8px;border:1px solid #d9e0e8;border-radius:6px"><option value="left">Izquierda</option><option value="center">Centro</option><option value="right">Derecha</option></select></div>';
-  $('replaceWarning').before(block);
-  $('replaceWarning').textContent='Se conserva la apariencia mediante una corrección visual. La fuente incrustada solo se usa si dispone de los caracteres nuevos; de lo contrario se usa una fuente similar. No elimina de forma segura el texto anterior.';
-  $('textDialog').style.maxHeight='90dvh';
-  $('textDialog').style.overflow='auto';
-  for(const id of ['dialogFontChoice','dialogFontSize','dialogTextColor','dialogBold','dialogItalic','textValue'])$(id).addEventListener('input',updateDialogFontNote);
-  $('fullRun').addEventListener('change',()=>{
-    if(!textTarget?.word)return;
-    const target=$('fullRun').checked?textTarget.word.full:textTarget.word;
-    if(!target)return;
-    textTarget.target=target;textTarget.point={x:target.x,y:target.y};
-    $('textValue').value=target.text;
-    setStyleControls('dialog',{...target,fontChoice:'auto'},target.sourceFont);
-    $('alignText').value=target.align;
-    updateDialogFontNote();
-  });
-}
-function getStyleIds(area){
-  return area==='dialog'?{choice:'dialogFontChoice',size:'dialogFontSize',color:'dialogTextColor',bold:'dialogBold',italic:'dialogItalic',note:'dialogFontNote'}:
-    {choice:'fontChoice',size:'fontSize',color:'textColor',bold:'bold',italic:'italic',note:'fontNote'};
 }
 function setStyleControls(area,op,source){
-  const ids=getStyleIds(area);
-  $(ids.choice).value=op.fontChoice||'auto';
-  if(!$(ids.choice).value)$(ids.choice).value='auto';
-  $(ids.size).value=Number((op.fontSize||12).toFixed(2));
-  $(ids.color).value=op.color||'#111827';
-  $(ids.bold).checked=!!op.bold;$(ids.italic).checked=!!op.italic;
-  $(ids.note).textContent=source?'Detectada: '+source.name+(source.embeddedReady?' · fuente incrustada disponible':' · familia equivalente'):'Selecciona una familia o usa la automática.';
-  if(area==='side')$('colorLabel').textContent=$(ids.color).value;
+  $('fontChoice').value=op.fontChoice||'auto';
+  if(!$('fontChoice').value)$('fontChoice').value='auto';
+  $('fontSize').value=Number((op.fontSize||12).toFixed(2));
+  $('textColor').value=op.color||'#111827';
+  $('bold').checked=!!op.bold;$('italic').checked=!!op.italic;
+  $('fontNote').textContent=source?'Detectada: '+source.name+(source.embeddedReady?' · fuente incrustada disponible':' · familia equivalente'):'Selecciona una familia o usa la automática.';
+  $('colorLabel').textContent=$('textColor').value;
+  $('inlineStyleOptions').classList.toggle('hidden',op.kind!=='replace');
+  $('inlineFit').checked=op.fit!==false;$('inlineAlign').value=op.align||'left';
 }
-function readStyles(area='side'){
-  const ids=getStyleIds(area);
-  return {fontSize:clamp(Number($(ids.size).value)||12,3,300),color:$(ids.color).value,bold:$(ids.bold).checked,italic:$(ids.italic).checked,fontChoice:$(ids.choice).value||'auto'};
+function readStyles(){
+  return {fontSize:clamp(Number($('fontSize').value)||12,3,300),color:$('textColor').value,bold:$('bold').checked,italic:$('italic').checked,fontChoice:$('fontChoice').value||'auto'};
 }
-function updateDialogFontNote(){
-  const f=textTarget?.target?.sourceFont,style=readStyles('dialog');
-  if(!f){$('dialogFontNote').textContent='La fuente se aplicará al texto nuevo.';return;}
-  if(style.fontChoice!=='auto'){$('dialogFontNote').textContent='Fuente elegida: '+style.fontChoice;return;}
-  const exact=canDisplayExact(f,$('textValue').value,style.bold,style.italic);
-  $('dialogFontNote').textContent='Detectada: '+f.name+' · '+(exact?'glifos de la fuente incrustada':'se utilizará '+f.family+' o su equivalente');
+// Un único campo editable situado sobre la coordenada exacta de la página.
+// Se confirma con Enter o al salir del campo; Escape descarta sin crear otra edición.
+function makeInlineOperation(point,target){
+  if(!target)return {kind:'text',...point,...readStyles(),text:''};
+  return {kind:'replace',x:target.x,y:target.y,text:target.text,
+    fontSize:target.fontSize,color:target.color,bold:target.bold,italic:target.italic,fontChoice:'auto',
+    coverW:target.w,coverH:target.h,sourceFont:target.sourceFont,sourceScale:target.sourceScale,
+    baselineOffset:target.baselineOffset,insetX:target.insetX,background:target.background,fit:target.fit!==false,align:target.align};
 }
-function promptText(point,target=null){
-  textTarget={pageId:page().id,point,target,word:target};
-  $('textDialogTitle').textContent=target?'Corregir texto':'Agregar texto';
-  $('textValue').value=target?.text||'';
-  $('replaceWarning').classList.toggle('hidden',!target);
-  $('replaceOptions').classList.toggle('hidden',!target);
-  $('fullRunLabel').classList.toggle('hidden',!target?.full);
-  $('fullRun').checked=false;$('fitText').checked=true;$('alignText').value=target?.align||'left';
-  setStyleControls('dialog',target?{...target,fontChoice:'auto'}:readStyles(),target?.sourceFont);
-  updateDialogFontNote();
-  $('textDialog').showModal();$('textValue').focus();$('textValue').select();
+function positionInline(){
+  const edit=inlineEditor,view=state.view;
+  if(!edit||!view||view.id!==edit.pageId)return;
+  const {input,op}=edit;
+  const a=mapPoint(view.base,view.view,op.x,op.y),b=mapPoint(view.base,view.view,op.x+1,op.y),c=mapPoint(view.base,view.view,op.x,op.y+1);
+  input.style.transform='matrix('+[b[0]-a[0],b[1]-a[1],c[0]-a[0],c[1]-a[1],a[0],a[1]].join(',')+')';
+  // Los glifos incrustados se pintan al confirmar. El campo nativo usa Unicode
+  // y la familia equivalente para que el usuario pueda escribir normalmente.
+  const manual=op.fontChoice==='auto'?(op.sourceFont?.family||'Arial'):op.fontChoice;
+  const fontOp={...op,fontChoice:manual};
+  const lines=input.value.split('\n');
+  const measured=lines.map(line=>lineMeasure(fontOp,line).width);
+  input.style.font=fontForLine(fontOp,'').font;
+  input.style.color=op.color;
+  input.style.background=op.background||'#ffffff';
+  input.style.caretColor=op.color;
+  input.style.lineHeight=(op.fontSize*1.22)+'px';
+  input.style.textAlign=op.align==='right'?'right':op.align==='center'?'center':'left';
+  const pad=op.insetX??0.5;
+  input.style.padding='0 '+pad+'px';
+  const minWidth=op.kind==='replace'?(op.coverW||16):Math.max(40,op.fontSize*4);
+  const width= Math.max(minWidth,Math.max(0,...measured)+pad*2+6);
+  input.style.width= Math.max(16,Math.min(width,Math.max(16,view.base.width-op.x)))+'px';
+  input.style.height=Math.max(op.coverH||0,op.fontSize*1.22*lines.length+2)+'px';
+}
+function finishInline(commit=false){
+  const edit=inlineEditor;
+  if(!edit)return;
+  inlineEditor=null;
+  const {input,op,existingId,pageId,original}=edit;
+  const value=input.value;
+  input.remove();
+  const destination=state.pages.find(p=>p.id===pageId);
+  if(!destination||!commit){drawOverlay();if(page())status(modeInfo[state.mode][1]);return;}
+  let changed=false;
+  if(existingId){
+    const existing=destination.ops.find(o=>o.id===existingId);
+    if(existing&&value!==original){
+      if(!value&&existing.kind==='text'){destination.ops=destination.ops.filter(o=>o.id!==existingId);state.selection=null;}
+      else{existing.text=value;state.selection=existingId;}
+      changed=true;
+    }else if(existing)state.selection=existingId;
+  }else if((op.kind==='replace'&&value!==original)||(op.kind==='text'&&value.trim())){
+    const final={...op,text:value,id:uid()};
+    destination.ops.push(final);
+    if(page()?.id===pageId)state.selection=final.id;
+    changed=true;
+  }
+  if(page()?.id===pageId){updateProperties();drawOverlay();status(modeInfo[state.mode][1]);}
+  if(changed)void refreshThumbs();
+}
+function beginInline(point,target=null,existing=null){
+  finishInline(true);
+  if(!state.view||state.view.id!==page()?.id)return;
+  const op=existing?{...existing}:makeInlineOperation(point,target);
+  const input=document.createElement('textarea');
+  input.rows=1;
+  input.id='inlinePdfText';
+  input.setAttribute('aria-label','Editar texto directamente en el PDF');
+  input.setAttribute('autocomplete','off');input.spellcheck=false;input.wrap='off';
+  input.value=op.text||'';
+  Object.assign(input.style,{position:'absolute',left:'0',top:'0',zIndex:'5',boxSizing:'border-box',border:'none',
+    outline:'1.5px solid #2469c6',borderRadius:'1px',boxShadow:'0 0 0 1px #d6e8ff',resize:'none',overflow:'hidden',
+    margin:'0',transformOrigin:'0 0',whiteSpace:'pre',letterSpacing:'normal',appearance:'none',display:'block'});
+  inlineEditor={input,op,pageId:page().id,existingId:existing?.id||null,original:input.value};
+  $('paper').append(input);
+  state.selection=existing?.id||null;
+  updateProperties();setStyleControls('side',op,op.sourceFont);drawOverlay();
+  positionInline();
+  input.addEventListener('input',()=>{
+    if(inlineEditor?.input!==input)return;
+    positionInline();
+    const f=op.sourceFont;
+    if(f)$('fontNote').textContent='Detectada: '+f.name+' · '+(canDisplayExact(f,input.value,!!op.bold,!!op.italic)?'fuente incrustada disponible':'se usará '+f.family+' o su equivalente');
+  });
+  input.addEventListener('keydown',e=>{
+    if(e.isComposing)return;
+    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();finishInline(false);}
+    else if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();e.stopPropagation();finishInline(true);}
+  });
+  input.addEventListener('blur',()=>{if(inlineEditor?.input===input)finishInline(true);});
+  input.addEventListener('pointerdown',e=>e.stopPropagation());
+  status('Editando directamente sobre el PDF · Enter: confirmar · Esc: cancelar · Mayús + Enter: nueva línea');
+  input.focus({preventScroll:true});input.select();
 }
 async function onPointerDown(e){
   if(state.busy||!page()||!state.view||e.button!==0)return;
-  let p=localPoint(e);if(!p)return;e.preventDefault();
-  const mode=state.mode;
-  if(mode==='text'){promptText(p);return;}
+  const p=localPoint(e);if(!p)return;e.preventDefault();
+  finishInline(true); const request=++inlineRequest,mode=state.mode;
+  if(mode==='text'){beginInline(p);return;}
   if(mode==='replace'){
+    const prior=hitOp(p);
+    if(prior&&(prior.kind==='text'||prior.kind==='replace')){beginInline(p,null,prior);return;}
     try{
-      const id=page().id,target=await findText(p);
-      if(page()?.id!==id||state.mode!=='replace')return;
-      if(!target){toast('No se encontró texto seleccionable. Usa Cubrir y Texto para corregir un PDF escaneado.');return;}
-      promptText({x:target.x,y:target.y},target);
-    }catch(e){toast('No se pudo identificar texto en esta página.');}
+      const id=page().id,view=state.view,word=await findText(p);
+      if(request!==inlineRequest||page()?.id!==id||state.mode!=='replace'||state.view!==view)return;
+      if(!word){toast('No se encontró texto seleccionable. Usa Cubrir y Texto para corregir un PDF escaneado.');return;}
+      const target=e.shiftKey&&word.full?word.full:word;
+      beginInline({x:target.x,y:target.y},target);
+    }catch(err){console.error(err);toast('No se pudo identificar texto en esta página.');}
     return;
   }
   if(mode==='image'&&state.pendingImage){
@@ -679,6 +742,7 @@ function downloadBytes(bytes,name){
   setTimeout(()=>URL.revokeObjectURL(url),60000);
 }
 async function exportPdf({extract=false,print=false}={}){
+  finishInline(true);
   if(state.busy||!page())return;
   const sourceName=page().source.name.replace(/\.pdf$/i,'');
   const list=extract?[page()]:state.pages.slice();
@@ -720,21 +784,9 @@ sign.addEventListener('pointerdown',e=>{sign.setPointerCapture(e.pointerId);sign
 sign.addEventListener('pointermove',e=>{if(signDrawing){const c=sign.getContext('2d');c.lineTo(...signPosition(e));c.stroke();}});
 for(const ev of ['pointerup','pointercancel'])sign.addEventListener(ev,()=>{signDrawing=false});
 $('clearSign').onclick=clearSignature;$('useSign').onclick=()=>void useSignature();
-$('textForm').onsubmit=e=>{
-  e.preventDefault();
-  if(!textTarget||page()?.id!==textTarget.pageId)return;
-  const text=$('textValue').value;if(!text.trim())return;
-  const target=textTarget.target;
-  const op={kind:target?'replace':'text',...textTarget.point,...readStyles('dialog'),text};
-  if(target){
-    Object.assign(op,{coverW:target.w,coverH:target.h,sourceFont:target.sourceFont,sourceScale:target.sourceScale,
-      baselineOffset:target.baselineOffset,insetX:target.insetX,background:target.background,fit:$('fitText').checked,align:$('alignText').value});
-  }
-  $('textDialog').close();addOp(op);textTarget=null;
-};
 $('applyEdit').onclick=()=>{
   const op=selected();if(!op)return;
-  if(op.kind==='text'||op.kind==='replace'){if(!$('opText').value.trim()){toast('Introduce un texto.');return;}Object.assign(op,readStyles(),{text:$('opText').value});}
+  if(op.kind==='text'||op.kind==='replace'){if(op.kind==='text'&&!$('opText').value.trim()){toast('Introduce un texto.');return;}Object.assign(op,readStyles(),{text:$('opText').value});if(op.kind==='replace'){op.fit=$('inlineFit').checked;op.align=$('inlineAlign').value;}}
   else{op.w=clamp(Number($('opWidth').value)||op.w,1,Math.max(1,state.view.base.width-op.x));op.h=clamp(Number($('opHeight').value)||op.h,1,Math.max(1,state.view.base.height-op.y));}
   updateProperties();drawOverlay();void refreshThumbs();toast('Edición actualizada.');
 };
@@ -743,6 +795,7 @@ $('removeEdit').onclick=()=>{
 };
 $('textColor').oninput=()=>{$('colorLabel').textContent=$('textColor').value;};
 const editor=$('editCanvas');editor.addEventListener('pointerdown',onPointerDown);editor.addEventListener('pointermove',onPointerMove);editor.addEventListener('pointerup',onPointerUp);editor.addEventListener('pointercancel',onPointerCancel);
+editor.addEventListener('dblclick',e=>{if(state.mode!=='select'||!page()||!state.view)return;const point=localPoint(e),op=point&&hitOp(point);if(op&&(op.kind==='text'||op.kind==='replace')){e.preventDefault();gesture=null;beginInline(point,null,op);}});
 const drop=$('welcome');
 for(const ev of ['dragover','dragenter'])drop.addEventListener(ev,e=>{e.preventDefault();drop.querySelector('.welcome-card').classList.add('dragging');});
 for(const ev of ['dragleave','drop'])drop.addEventListener(ev,e=>{e.preventDefault();drop.querySelector('.welcome-card').classList.remove('dragging');});
